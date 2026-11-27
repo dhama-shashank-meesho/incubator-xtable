@@ -86,6 +86,26 @@ public class IcebergDataFileUpdatesSync {
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
+    applySnapshot(
+        table,
+        internalTable,
+        transaction,
+        partitionedDataFiles,
+        schema,
+        partitionSpec,
+        metadata,
+        ConcurrentCommitCheck.NONE);
+  }
+
+  public void applySnapshot(
+      Table table,
+      InternalTable internalTable,
+      Transaction transaction,
+      List<PartitionFileGroup> partitionedDataFiles,
+      Schema schema,
+      PartitionSpec partitionSpec,
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
 
     Map<String, DataFile> previousFiles = new HashMap<>();
     try (CloseableIterable<FileScanTask> iterator = table.newScan().planFiles()) {
@@ -100,7 +120,13 @@ public class IcebergDataFileUpdatesSync {
         InternalFilesDiff.findNewAndRemovedFiles(partitionedDataFiles, previousFiles);
 
     applyDiff(
-        transaction, diff.getFilesAdded(), diff.getFilesRemoved(), schema, partitionSpec, metadata);
+        transaction,
+        diff.getFilesAdded(),
+        diff.getFilesRemoved(),
+        schema,
+        partitionSpec,
+        metadata,
+        commitCheck);
   }
 
   /**
@@ -138,6 +164,22 @@ public class IcebergDataFileUpdatesSync {
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
+    applyDiff(
+        transaction,
+        internalFilesDiff,
+        schema,
+        partitionSpec,
+        metadata,
+        ConcurrentCommitCheck.NONE);
+  }
+
+  public void applyDiff(
+      Transaction transaction,
+      InternalFilesDiff internalFilesDiff,
+      Schema schema,
+      PartitionSpec partitionSpec,
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
 
     Collection<DataFile> filesRemoved =
         internalFilesDiff.dataFilesRemoved().stream()
@@ -150,7 +192,8 @@ public class IcebergDataFileUpdatesSync {
         filesRemoved,
         schema,
         partitionSpec,
-        metadata);
+        metadata,
+        commitCheck);
   }
 
   private void applyDiff(
@@ -159,8 +202,10 @@ public class IcebergDataFileUpdatesSync {
       Collection<DataFile> filesRemoved,
       Schema schema,
       PartitionSpec partitionSpec,
-      TableSyncMetadata metadata) {
-    if (manifestBatchSize > 0 && filesRemoved.isEmpty()) {
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
+    // A fast append cannot be validated, so a checked commit always goes through the overwrite.
+    if (manifestBatchSize > 0 && filesRemoved.isEmpty() && !commitCheck.isEnabled()) {
       appendInManifestBatches(transaction, filesAdded.iterator(), schema, partitionSpec, metadata);
       return;
     }
@@ -170,6 +215,7 @@ public class IcebergDataFileUpdatesSync {
         .map(file -> (InternalDataFile) file)
         .forEach(f -> overwriteFiles.addFile(getDataFile(partitionSpec, schema, f)));
     filesRemoved.forEach(overwriteFiles::deleteFile);
+    commitCheck.applyTo(overwriteFiles);
     overwriteFiles.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
     overwriteFiles.commit();
   }

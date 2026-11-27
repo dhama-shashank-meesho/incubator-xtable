@@ -78,6 +78,7 @@ import org.apache.iceberg.TableScan;
 import org.apache.iceberg.Transaction;
 import org.apache.iceberg.catalog.Namespace;
 import org.apache.iceberg.catalog.TableIdentifier;
+import org.apache.iceberg.exceptions.ValidationException;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
 import org.apache.iceberg.hadoop.HadoopCatalog;
@@ -103,6 +104,7 @@ import org.apache.xtable.model.stat.Range;
 import org.apache.xtable.model.storage.DataLayoutStrategy;
 import org.apache.xtable.model.storage.FileFormat;
 import org.apache.xtable.model.storage.InternalDataFile;
+import org.apache.xtable.model.storage.InternalFilesDiff;
 import org.apache.xtable.model.storage.PartitionFileGroup;
 import org.apache.xtable.model.storage.TableFormat;
 import org.apache.xtable.model.sync.SyncResult;
@@ -1169,6 +1171,124 @@ public class TestIcebergSync {
   private long countManifestLists() throws IOException {
     try (Stream<Path> files = Files.list(basePath.resolve("metadata"))) {
       return files.filter(file -> file.getFileName().toString().startsWith("snap-")).count();
+    }
+  }
+
+  @Test
+  public void testConcurrentSyncOfSameCommitFailsInsteadOfListingFilesTwice() {
+    InternalDataFile dataFile1 = getDataFile(1, Collections.emptyList());
+    InternalDataFile dataFile2 = getDataFile(2, Collections.emptyList());
+    InternalDataFile dataFile3 = getDataFile(3, Collections.emptyList());
+    InternalTable table = initTableForIncrementalSyncs(dataFile1);
+
+    // Both runs load the table before either commits, as two overlapping conversions do.
+    IcebergConversionTarget runA = getConversionTarget();
+    IcebergConversionTarget runB = getConversionTarget();
+    runA.setValidateConcurrentCommits(true);
+    runB.setValidateConcurrentCommits(true);
+    syncDiff(runA, table, "1", dataFile2, dataFile3);
+    assertThrows(ValidationException.class, () -> syncDiff(runB, table, "1", dataFile2, dataFile3));
+
+    Map<String, Long> entries = liveEntriesByPath();
+    assertEquals(3, entries.size());
+    entries.forEach((path, count) -> assertEquals(1L, count, path));
+    // The next run starts from run A's commit and syncs normally.
+    IcebergConversionTarget nextRun = getConversionTarget();
+    nextRun.setValidateConcurrentCommits(true);
+    syncDiff(nextRun, table, "2", getDataFile(4, Collections.emptyList()));
+    assertEquals(4, liveEntriesByPath().size());
+  }
+
+  @Test
+  public void testConcurrentSyncOfSameCommitListsFilesTwiceWithoutValidation() {
+    InternalDataFile dataFile1 = getDataFile(1, Collections.emptyList());
+    InternalDataFile dataFile2 = getDataFile(2, Collections.emptyList());
+    InternalTable table = initTableForIncrementalSyncs(dataFile1);
+
+    IcebergConversionTarget runA = getConversionTarget();
+    IcebergConversionTarget runB = getConversionTarget();
+    syncDiff(runA, table, "1", dataFile2);
+    syncDiff(runB, table, "1", dataFile2);
+
+    assertEquals(2L, liveEntriesByPath().get(dataFile2.getPhysicalPath()));
+  }
+
+  @Test
+  public void testValidatedTargetSyncsConsecutiveCommits() {
+    InternalTable table = initTableForIncrementalSyncs(getDataFile(1, Collections.emptyList()));
+
+    IcebergConversionTarget run = getConversionTarget();
+    run.setValidateConcurrentCommits(true);
+    // Each commit builds on the one this target made before it, so none of them conflicts.
+    syncDiff(run, table, "1", getDataFile(2, Collections.emptyList()));
+    syncDiff(run, table, "2", getDataFile(3, Collections.emptyList()));
+    syncDiff(run, table, "3", getDataFile(4, Collections.emptyList()));
+
+    assertEquals(4, liveEntriesByPath().size());
+  }
+
+  @Test
+  public void testFirstSyncFailsWhenAnotherRunCreatedTheTableFirst() {
+    InternalDataFile dataFile1 = getDataFile(1, Collections.emptyList());
+    InternalTable table =
+        getInternalTable(tableName, basePath, internalSchema, null, LAST_COMMIT_TIME);
+    stubForIncrementalSyncs();
+
+    // Neither run finds a table, so both start from no snapshot at all.
+    IcebergConversionTarget runA = getConversionTarget();
+    IcebergConversionTarget runB = getConversionTarget();
+    runA.setValidateConcurrentCommits(true);
+    runB.setValidateConcurrentCommits(true);
+    syncDiff(runA, table, "0", dataFile1);
+    assertThrows(ValidationException.class, () -> syncDiff(runB, table, "0", dataFile1));
+
+    assertEquals(1L, liveEntriesByPath().get(dataFile1.getPhysicalPath()));
+  }
+
+  /** Creates the table with the given files committed, as a first sync leaves it. */
+  private InternalTable initTableForIncrementalSyncs(InternalDataFile... dataFiles) {
+    InternalTable table =
+        getInternalTable(tableName, basePath, internalSchema, null, LAST_COMMIT_TIME);
+    stubForIncrementalSyncs();
+    syncDiff(getConversionTarget(), table, "0", dataFiles);
+    return table;
+  }
+
+  private void stubForIncrementalSyncs() {
+    when(mockSchemaExtractor.toIceberg(internalSchema)).thenReturn(icebergSchema);
+    when(mockPartitionSpecExtractor.toIceberg(eq(null), any(Schema.class)))
+        .thenReturn(PartitionSpec.unpartitioned());
+    when(mockColumnStatsConverter.toIceberg(any(Schema.class), anyLong(), anyList()))
+        .thenAnswer(invocation -> new Metrics(invocation.getArgument(1), null, null, null, null));
+  }
+
+  /** One incremental sync round of one source commit, in the order TableFormatSync runs it. */
+  private void syncDiff(
+      IcebergConversionTarget target,
+      InternalTable table,
+      String sourceIdentifier,
+      InternalDataFile... filesAdded) {
+    target.beginSync(table);
+    target.syncSchema(table.getReadSchema());
+    target.syncPartitionSpec(table.getPartitioningFields());
+    target.syncMetadata(
+        TableSyncMetadata.of(
+            table.getLatestCommitTime(), Collections.emptyList(), "TEST", sourceIdentifier));
+    target.syncFilesForDiff(
+        InternalFilesDiff.builder()
+            .filesAdded(Arrays.asList(filesAdded))
+            .filesRemoved(Collections.emptyList())
+            .build());
+    target.completeSync();
+  }
+
+  @SneakyThrows
+  private Map<String, Long> liveEntriesByPath() {
+    Table table = new HadoopTables(CONFIGURATION).load(basePath.toString());
+    try (CloseableIterable<FileScanTask> tasks = table.newScan().planFiles()) {
+      return Stream.of(Iterables.toArray(tasks, FileScanTask.class))
+          .collect(
+              Collectors.groupingBy(task -> task.file().path().toString(), Collectors.counting()));
     }
   }
 
