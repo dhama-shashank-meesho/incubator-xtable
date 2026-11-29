@@ -64,6 +64,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.api.parallel.Execution;
 import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.Mockito;
 
@@ -1243,6 +1245,41 @@ public class TestIcebergSync {
     assertThrows(ValidationException.class, () -> syncDiff(runB, table, "0", dataFile1));
 
     assertEquals(1L, liveEntriesByPath().get(dataFile1.getPhysicalPath()));
+  }
+
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  public void testFullSyncListsRepeatedFilesOnce(boolean validateConcurrentCommits) {
+    InternalDataFile dataFile1 = getDataFile(1, Collections.emptyList());
+    InternalDataFile dataFile2 = getDataFile(2, Collections.emptyList());
+    InternalDataFile dataFile3 = getDataFile(3, Collections.emptyList());
+    InternalDataFile dataFile4 = getDataFile(4, Collections.emptyList());
+    InternalTable table = initTableForIncrementalSyncs(dataFile1, dataFile2, dataFile3);
+    // Unvalidated runs that replay commits list files again, each time in another manifest.
+    syncDiff(getConversionTarget(), table, "1", dataFile2, dataFile3);
+    syncDiff(getConversionTarget(), table, "1", dataFile3);
+    assertEquals(2L, liveEntriesByPath().get(dataFile2.getPhysicalPath()));
+    assertEquals(3L, liveEntriesByPath().get(dataFile3.getPhysicalPath()));
+
+    // The source now has files 1, 2 and 4: file 3 was removed and file 4 added.
+    IcebergConversionTarget target = getConversionTarget();
+    target.setValidateConcurrentCommits(validateConcurrentCommits);
+    target.beginSync(table);
+    target.syncSchema(table.getReadSchema());
+    target.syncPartitionSpec(table.getPartitioningFields());
+    target.syncMetadata(
+        TableSyncMetadata.of(table.getLatestCommitTime(), Collections.emptyList(), "TEST", "2"));
+    target.syncFilesForSnapshot(
+        buildSnapshot(table, "2", dataFile1, dataFile2, dataFile4).getPartitionedDataFiles());
+    target.completeSync();
+
+    Map<String, Long> entries = liveEntriesByPath();
+    assertEquals(
+        Stream.of(dataFile1, dataFile2, dataFile4)
+            .map(InternalDataFile::getPhysicalPath)
+            .collect(Collectors.toSet()),
+        entries.keySet());
+    entries.forEach((path, count) -> assertEquals(1L, count, path));
   }
 
   /** Creates the table with the given files committed, as a first sync leaves it. */
