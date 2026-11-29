@@ -87,6 +87,17 @@ public class DeltaConversionSource implements ConversionSource<Long> {
   // See DeltaConversionSourceConfig#REUSE_METADATA_ACROSS_COMMITS.
   @Builder.Default private final boolean reuseMetadataAcrossCommits = false;
 
+  /**
+   * When true, a commit with no remove actions contributes none of its dataChange=false adds. By
+   * the Delta protocol such an add is a file already in the table, committed again to update its
+   * metadata (e.g. the row-tracking backfill re-commits every file to set baseRowId). Adding it
+   * again would list the file twice in the target.
+   */
+  public static final String SKIP_RELISTED_FILES_PROPERTY = "xtable.delta.skipRelistedFiles";
+
+  @Builder.Default
+  private final boolean skipRelistedFiles = Boolean.getBoolean(SKIP_RELISTED_FILES_PROPERTY);
+
   // Scoped to a single backlog; cleared by resetState.
   private Metadata cachedMetadata;
   private Long lastProcessedVersion;
@@ -165,6 +176,9 @@ public class DeltaConversionSource implements ConversionSource<Long> {
             .filter(AddFile.class::isInstance)
             .map(AddFile.class::cast)
             .collect(Collectors.toList());
+    if (skipRelistedFiles) {
+      addActions = dropRelistedFiles(versionNumber, addActions, actionsForVersion);
+    }
     List<InternalDataFile> addedDataFiles =
         actionsConverter.convertAddActionsToInternalDataFiles(
             addActions,
@@ -224,6 +238,28 @@ public class DeltaConversionSource implements ConversionSource<Long> {
         .filesDiff(internalFilesDiff)
         .sourceIdentifier(getCommitIdentifier(versionNumber))
         .build();
+  }
+
+  /**
+   * The Delta protocol requires a {@code dataChange=false} add to name a file already in the table,
+   * unless its records come from files removed in the same commit (as in OPTIMIZE). So in a commit
+   * without removes, those adds re-list files the target already has and are dropped.
+   */
+  private static List<AddFile> dropRelistedFiles(
+      Long versionNumber, List<AddFile> addActions, List<Action> actionsForVersion) {
+    if (actionsForVersion.stream().anyMatch(RemoveFile.class::isInstance)) {
+      return addActions;
+    }
+    List<AddFile> newFiles =
+        addActions.stream().filter(AddFile::dataChange).collect(Collectors.toList());
+    if (newFiles.size() < addActions.size()) {
+      log.info(
+          "Skipping {} file(s) that Delta version {} re-lists with dataChange=false and no removes;"
+              + " they are already in the table",
+          addActions.size() - newFiles.size(),
+          versionNumber);
+    }
+    return newFiles;
   }
 
   @Override

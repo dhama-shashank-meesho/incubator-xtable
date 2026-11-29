@@ -859,6 +859,91 @@ public class ITDeltaConversionSource {
     ValidationTestHelper.validateTableChanges(allActiveFiles, allTableChanges);
   }
 
+  @ParameterizedTest
+  @MethodSource("testWithPartitionToggle")
+  public void testRelistedFilesAreNotAddedAgain(boolean isPartitioned) {
+    String tableName = GenericTable.getTableName();
+    TestSparkDeltaTable testSparkDeltaTable =
+        new TestSparkDeltaTable(
+            tableName, tempDir, sparkSession, isPartitioned ? "yearOfBirth" : null, false);
+    List<List<String>> allActiveFiles = new ArrayList<>();
+    List<TableChange> allTableChanges = new ArrayList<>();
+    testSparkDeltaTable.insertRows(50);
+    Long timestamp1 = testSparkDeltaTable.getLastCommitTimestamp();
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    testSparkDeltaTable.insertRows(50);
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    // Every file again with dataChange=false and no removes: the set of active files is unchanged.
+    testSparkDeltaTable.relistAllFiles();
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    testSparkDeltaTable.insertRows(50);
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    // OPTIMIZE also adds files with dataChange=false, together with removes of the files they
+    // replace, so its adds are kept.
+    testSparkDeltaTable.runCompaction();
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    testSparkDeltaTable.insertRows(50);
+    allActiveFiles.add(testSparkDeltaTable.getAllActiveFiles());
+
+    DeltaConversionSource conversionSource =
+        DeltaConversionSource.builder()
+            .sparkSession(sparkSession)
+            .deltaLog(DeltaLog.forTable(sparkSession, testSparkDeltaTable.getBasePath()))
+            .deltaTable(DeltaTable.forPath(sparkSession, testSparkDeltaTable.getBasePath()))
+            .tableName(tableName)
+            .basePath(testSparkDeltaTable.getBasePath())
+            .skipRelistedFiles(true)
+            .build();
+    InstantsForIncrementalSync instantsForIncrementalSync =
+        InstantsForIncrementalSync.builder()
+            .lastSyncInstant(Instant.ofEpochMilli(timestamp1))
+            .build();
+    CommitsBacklog<Long> commitsBacklog =
+        conversionSource.getCommitsBacklog(instantsForIncrementalSync);
+    for (Long version : commitsBacklog.getCommitsToProcess()) {
+      allTableChanges.add(conversionSource.getTableChangeForCommit(version));
+    }
+    ValidationTestHelper.validateTableChanges(allActiveFiles, allTableChanges);
+    assertTrue(allTableChanges.get(1).getFilesDiff().dataFilesAdded().isEmpty());
+  }
+
+  @Test
+  public void testRelistedFilesAreAddedAgainWhenNotSkipped() {
+    String tableName = GenericTable.getTableName();
+    TestSparkDeltaTable testSparkDeltaTable =
+        new TestSparkDeltaTable(tableName, tempDir, sparkSession, null, false);
+    testSparkDeltaTable.insertRows(50);
+    Long timestamp1 = testSparkDeltaTable.getLastCommitTimestamp();
+    testSparkDeltaTable.insertRows(50);
+    testSparkDeltaTable.relistAllFiles();
+    List<String> activeFiles = testSparkDeltaTable.getAllActiveFiles();
+
+    DeltaConversionSource conversionSource =
+        DeltaConversionSource.builder()
+            .sparkSession(sparkSession)
+            .deltaLog(DeltaLog.forTable(sparkSession, testSparkDeltaTable.getBasePath()))
+            .deltaTable(DeltaTable.forPath(sparkSession, testSparkDeltaTable.getBasePath()))
+            .tableName(tableName)
+            .basePath(testSparkDeltaTable.getBasePath())
+            .skipRelistedFiles(false)
+            .build();
+    CommitsBacklog<Long> commitsBacklog =
+        conversionSource.getCommitsBacklog(
+            InstantsForIncrementalSync.builder()
+                .lastSyncInstant(Instant.ofEpochMilli(timestamp1))
+                .build());
+    List<Long> versions = commitsBacklog.getCommitsToProcess();
+    assertEquals(2, versions.size());
+    TableChange relisted = conversionSource.getTableChangeForCommit(versions.get(1));
+    // Without the skip, the commit lists every active file as added again.
+    ValidationTestHelper.validateTableChange(Collections.emptyList(), activeFiles, relisted);
+  }
+
   private void validateDeltaPartitioning(InternalSnapshot internalSnapshot) {
     List<InternalPartitionField> partitionFields =
         internalSnapshot.getTable().getPartitioningFields();

@@ -68,6 +68,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -100,6 +104,7 @@ import org.apache.xtable.conversion.ConversionController;
 import org.apache.xtable.conversion.ConversionSourceProvider;
 import org.apache.xtable.conversion.SourceTable;
 import org.apache.xtable.conversion.TargetTable;
+import org.apache.xtable.delta.DeltaConversionSource;
 import org.apache.xtable.delta.DeltaConversionSourceProvider;
 import org.apache.xtable.hudi.HudiConversionSourceProvider;
 import org.apache.xtable.hudi.HudiTargetConfig;
@@ -1117,6 +1122,39 @@ public class ITConversionController {
       checkDatasetEquivalence(DELTA, table, targetTableFormats, 180);
     } finally {
       System.clearProperty("xtable.snapshot.streamFiles");
+    }
+  }
+
+  // Both cases set and clear the same system properties, so they must not overlap.
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Execution(ExecutionMode.SAME_THREAD)
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
+  public void testDeltaToIcebergSkipsRelistedFiles(boolean mergeCommits) {
+    String tableName = getTableName();
+    List<String> targetTableFormats = Collections.singletonList(ICEBERG);
+    ConversionSourceProvider<?> conversionSourceProvider = getConversionSourceProvider(DELTA);
+    System.setProperty(DeltaConversionSource.SKIP_RELISTED_FILES_PROPERTY, "true");
+    System.setProperty("xtable.incremental.mergeCommits", String.valueOf(mergeCommits));
+    try (TestSparkDeltaTable table =
+        TestSparkDeltaTable.forStandardSchemaAndPartitioning(
+            tableName, tempDir, sparkSession, "level")) {
+      table.insertRows(20);
+      table.insertRows(20);
+      ConversionConfig conversionConfig =
+          getTableSyncConfig(
+              DELTA, SyncMode.INCREMENTAL, tableName, table, targetTableFormats, null, null);
+      conversionController.sync(conversionConfig, conversionSourceProvider);
+      checkDatasetEquivalence(DELTA, table, targetTableFormats, 40);
+
+      // A row-tracking backfill re-lists every file the target already has.
+      table.relistAllFiles();
+      table.insertRows(10);
+      conversionController.sync(conversionConfig, conversionSourceProvider);
+      checkDatasetEquivalence(DELTA, table, targetTableFormats, 50);
+    } finally {
+      System.clearProperty(DeltaConversionSource.SKIP_RELISTED_FILES_PROPERTY);
+      System.clearProperty("xtable.incremental.mergeCommits");
     }
   }
 
