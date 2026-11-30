@@ -19,17 +19,21 @@
 package org.apache.xtable.iceberg;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collection;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 import java.util.UUID;
 import java.util.stream.Collectors;
 import java.util.stream.StreamSupport;
 
 import lombok.AccessLevel;
 import lombok.AllArgsConstructor;
+import lombok.extern.log4j.Log4j2;
 
 import org.apache.iceberg.AppendFiles;
 import org.apache.iceberg.DataFile;
@@ -59,6 +63,7 @@ import org.apache.xtable.model.storage.InternalFile;
 import org.apache.xtable.model.storage.InternalFilesDiff;
 import org.apache.xtable.model.storage.PartitionFileGroup;
 
+@Log4j2
 @AllArgsConstructor(access = AccessLevel.PACKAGE)
 public class IcebergDataFileUpdatesSync {
   // When positive, a sync that only adds files writes them into manifests of this many files each
@@ -86,21 +91,86 @@ public class IcebergDataFileUpdatesSync {
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
+    applySnapshot(
+        table,
+        internalTable,
+        transaction,
+        partitionedDataFiles,
+        schema,
+        partitionSpec,
+        metadata,
+        ConcurrentCommitCheck.NONE);
+  }
+
+  public void applySnapshot(
+      Table table,
+      InternalTable internalTable,
+      Transaction transaction,
+      List<PartitionFileGroup> partitionedDataFiles,
+      Schema schema,
+      PartitionSpec partitionSpec,
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
 
     Map<String, DataFile> previousFiles = new HashMap<>();
+    Set<String> repeatedPaths = new HashSet<>();
+    long[] entries = {0};
     try (CloseableIterable<FileScanTask> iterator = table.newScan().planFiles()) {
       StreamSupport.stream(iterator.spliterator(), false)
           .map(FileScanTask::file)
-          .forEach(file -> previousFiles.put(file.path().toString(), file));
+          .forEach(
+              file -> {
+                entries[0]++;
+                String path = file.path().toString();
+                if (previousFiles.put(path, file) != null) {
+                  repeatedPaths.add(path);
+                }
+              });
     } catch (Exception e) {
       throw new ReadException("Failed to iterate through Iceberg data files", e);
     }
 
     FilesDiff<InternalFile, DataFile> diff =
         InternalFilesDiff.findNewAndRemovedFiles(partitionedDataFiles, previousFiles);
+    Collection<? extends InternalFile> filesAdded = diff.getFilesAdded();
+    Collection<DataFile> filesRemoved = diff.getFilesRemoved();
+    if (!repeatedPaths.isEmpty()) {
+      log.info(
+          "Removing {} repeated entries of {} paths from {}",
+          entries[0] - previousFiles.size(),
+          repeatedPaths.size(),
+          table.location());
+      List<InternalFile> added = new ArrayList<>(filesAdded);
+      List<DataFile> removed = new ArrayList<>();
+      // The diff keys the table's files by path, so a path listed more than once looks like one
+      // file: a path still in the source is left alone, and a removed one loses only the entry it
+      // was scanned from. Delete every entry of such a path and add the source's file back once.
+      for (DataFile file : filesRemoved) {
+        String path = file.path().toString();
+        removed.add(repeatedPaths.contains(path) ? withoutManifestLocation(table, file) : file);
+      }
+      partitionedDataFiles.stream()
+          .flatMap(group -> group.getDataFiles().stream())
+          .filter(file -> repeatedPaths.contains(file.getPhysicalPath()))
+          .forEach(
+              file -> {
+                added.add(file);
+                removed.add(
+                    withoutManifestLocation(table, previousFiles.get(file.getPhysicalPath())));
+              });
+      filesAdded = added;
+      filesRemoved = removed;
+    }
 
-    applyDiff(
-        transaction, diff.getFilesAdded(), diff.getFilesRemoved(), schema, partitionSpec, metadata);
+    applyDiff(transaction, filesAdded, filesRemoved, schema, partitionSpec, metadata, commitCheck);
+  }
+
+  /**
+   * A scanned file carries the manifest it was read from, and Iceberg then removes its path from
+   * that manifest only. A copy without it makes Iceberg remove every entry of the path.
+   */
+  private static DataFile withoutManifestLocation(Table table, DataFile file) {
+    return DataFiles.builder(table.specs().get(file.specId())).copy(file).build();
   }
 
   /**
@@ -138,6 +208,22 @@ public class IcebergDataFileUpdatesSync {
       Schema schema,
       PartitionSpec partitionSpec,
       TableSyncMetadata metadata) {
+    applyDiff(
+        transaction,
+        internalFilesDiff,
+        schema,
+        partitionSpec,
+        metadata,
+        ConcurrentCommitCheck.NONE);
+  }
+
+  public void applyDiff(
+      Transaction transaction,
+      InternalFilesDiff internalFilesDiff,
+      Schema schema,
+      PartitionSpec partitionSpec,
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
 
     Collection<DataFile> filesRemoved =
         internalFilesDiff.dataFilesRemoved().stream()
@@ -150,7 +236,8 @@ public class IcebergDataFileUpdatesSync {
         filesRemoved,
         schema,
         partitionSpec,
-        metadata);
+        metadata,
+        commitCheck);
   }
 
   private void applyDiff(
@@ -159,8 +246,10 @@ public class IcebergDataFileUpdatesSync {
       Collection<DataFile> filesRemoved,
       Schema schema,
       PartitionSpec partitionSpec,
-      TableSyncMetadata metadata) {
-    if (manifestBatchSize > 0 && filesRemoved.isEmpty()) {
+      TableSyncMetadata metadata,
+      ConcurrentCommitCheck commitCheck) {
+    // A fast append cannot be validated, so a checked commit always goes through the overwrite.
+    if (manifestBatchSize > 0 && filesRemoved.isEmpty() && !commitCheck.isEnabled()) {
       appendInManifestBatches(transaction, filesAdded.iterator(), schema, partitionSpec, metadata);
       return;
     }
@@ -170,6 +259,7 @@ public class IcebergDataFileUpdatesSync {
         .map(file -> (InternalDataFile) file)
         .forEach(f -> overwriteFiles.addFile(getDataFile(partitionSpec, schema, f)));
     filesRemoved.forEach(overwriteFiles::deleteFile);
+    commitCheck.applyTo(overwriteFiles);
     overwriteFiles.set(TableSyncMetadata.XTABLE_METADATA, metadata.toJson());
     overwriteFiles.commit();
   }

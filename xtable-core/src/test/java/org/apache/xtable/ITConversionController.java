@@ -28,6 +28,7 @@ import static org.apache.xtable.model.storage.TableFormat.PAIMON;
 import static org.apache.xtable.model.storage.TableFormat.PARQUET;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.net.URI;
 import java.nio.ByteBuffer;
@@ -44,6 +45,7 @@ import java.util.Arrays;
 import java.util.Base64;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -68,6 +70,10 @@ import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.junit.jupiter.api.parallel.Execution;
+import org.junit.jupiter.api.parallel.ExecutionMode;
+import org.junit.jupiter.api.parallel.ResourceLock;
+import org.junit.jupiter.api.parallel.Resources;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.EnumSource;
@@ -83,9 +89,11 @@ import org.apache.hudi.common.model.HoodieTableType;
 import org.apache.hudi.common.table.HoodieTableVersion;
 import org.apache.hudi.common.table.timeline.HoodieInstant;
 
+import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.hadoop.HadoopTables;
+import org.apache.iceberg.io.CloseableIterable;
 
 import org.apache.spark.sql.delta.DeltaLog;
 
@@ -100,6 +108,7 @@ import org.apache.xtable.conversion.ConversionController;
 import org.apache.xtable.conversion.ConversionSourceProvider;
 import org.apache.xtable.conversion.SourceTable;
 import org.apache.xtable.conversion.TargetTable;
+import org.apache.xtable.delta.DeltaConversionSource;
 import org.apache.xtable.delta.DeltaConversionSourceProvider;
 import org.apache.xtable.hudi.HudiConversionSourceProvider;
 import org.apache.xtable.hudi.HudiTargetConfig;
@@ -1118,6 +1127,87 @@ public class ITConversionController {
     } finally {
       System.clearProperty("xtable.snapshot.streamFiles");
     }
+  }
+
+  // Both cases set and clear the same system properties, so they must not overlap.
+  @ParameterizedTest
+  @ValueSource(booleans = {false, true})
+  @Execution(ExecutionMode.SAME_THREAD)
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
+  public void testDeltaToIcebergSkipsRelistedFiles(boolean mergeCommits) {
+    String tableName = getTableName();
+    List<String> targetTableFormats = Collections.singletonList(ICEBERG);
+    ConversionSourceProvider<?> conversionSourceProvider = getConversionSourceProvider(DELTA);
+    System.setProperty(DeltaConversionSource.SKIP_RELISTED_FILES_PROPERTY, "true");
+    System.setProperty("xtable.incremental.mergeCommits", String.valueOf(mergeCommits));
+    try (TestSparkDeltaTable table =
+        TestSparkDeltaTable.forStandardSchemaAndPartitioning(
+            tableName, tempDir, sparkSession, "level")) {
+      table.insertRows(20);
+      table.insertRows(20);
+      ConversionConfig conversionConfig =
+          getTableSyncConfig(
+              DELTA, SyncMode.INCREMENTAL, tableName, table, targetTableFormats, null, null);
+      conversionController.sync(conversionConfig, conversionSourceProvider);
+      checkDatasetEquivalence(DELTA, table, targetTableFormats, 40);
+
+      // A row-tracking backfill re-lists every file the target already has.
+      table.relistAllFiles();
+      table.insertRows(10);
+      conversionController.sync(conversionConfig, conversionSourceProvider);
+      checkDatasetEquivalence(DELTA, table, targetTableFormats, 50);
+    } finally {
+      System.clearProperty(DeltaConversionSource.SKIP_RELISTED_FILES_PROPERTY);
+      System.clearProperty("xtable.incremental.mergeCommits");
+    }
+  }
+
+  // Clears the property testDeltaToIcebergSkipsRelistedFiles sets, so it must not overlap with it.
+  @Test
+  @Execution(ExecutionMode.SAME_THREAD)
+  @ResourceLock(Resources.SYSTEM_PROPERTIES)
+  public void testFullSyncRepairsFilesListedMoreThanOnce() throws Exception {
+    String tableName = getTableName();
+    List<String> targetTableFormats = Collections.singletonList(ICEBERG);
+    ConversionSourceProvider<?> conversionSourceProvider = getConversionSourceProvider(DELTA);
+    System.clearProperty(DeltaConversionSource.SKIP_RELISTED_FILES_PROPERTY);
+    try (TestSparkDeltaTable table =
+        TestSparkDeltaTable.forStandardSchemaAndPartitioning(
+            tableName, tempDir, sparkSession, "level")) {
+      table.insertRows(20);
+      table.insertRows(20);
+      conversionController.sync(
+          getTableSyncConfig(
+              DELTA, SyncMode.INCREMENTAL, tableName, table, targetTableFormats, null, null),
+          conversionSourceProvider);
+      // Without skipping re-listed files, the backfill lists every existing file a second time.
+      table.relistAllFiles();
+      table.insertRows(10);
+      conversionController.sync(
+          getTableSyncConfig(
+              DELTA, SyncMode.INCREMENTAL, tableName, table, targetTableFormats, null, null),
+          conversionSourceProvider);
+      List<String> paths = icebergDataFilePaths(table.getBasePath());
+      assertTrue(paths.size() > new HashSet<>(paths).size());
+
+      conversionController.sync(
+          getTableSyncConfig(
+              DELTA, SyncMode.FULL, tableName, table, targetTableFormats, null, null),
+          conversionSourceProvider);
+      paths = icebergDataFilePaths(table.getBasePath());
+      assertEquals(new HashSet<>(paths).size(), paths.size());
+      assertEquals(table.getAllActiveFiles().size(), paths.size());
+      checkDatasetEquivalence(DELTA, table, targetTableFormats, 50);
+    }
+  }
+
+  private List<String> icebergDataFilePaths(String basePath) throws Exception {
+    Table icebergTable = new HadoopTables(jsc.hadoopConfiguration()).load(basePath);
+    List<String> paths = new ArrayList<>();
+    try (CloseableIterable<FileScanTask> tasks = icebergTable.newScan().planFiles()) {
+      tasks.forEach(task -> paths.add(task.file().path().toString()));
+    }
+    return paths;
   }
 
   private Map<String, String> getTimeTravelOption(String tableFormat, Instant time) {

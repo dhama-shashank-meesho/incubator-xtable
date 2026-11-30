@@ -39,6 +39,11 @@ import org.apache.spark.sql.SparkSession;
 import org.apache.spark.sql.functions;
 
 import org.apache.spark.sql.delta.DeltaLog;
+import org.apache.spark.sql.delta.DeltaOperations;
+import org.apache.spark.sql.delta.OptimisticTransaction;
+import org.apache.spark.sql.delta.actions.Action;
+
+import scala.collection.JavaConverters;
 
 import com.google.common.base.Preconditions;
 
@@ -202,6 +207,32 @@ public class TestSparkDeltaTable implements GenericTable<Row, Object>, Closeable
 
   public void runClustering() {
     deltaTable.optimize().executeZOrderBy("gender");
+  }
+
+  /**
+   * Commits every active file again as an add with {@code dataChange=false} and no removes, the
+   * shape of the commits Delta writes when it backfills row tracking on an existing table.
+   */
+  public void relistAllFiles() {
+    OptimisticTransaction transaction = deltaLog.startTransaction();
+    List<Action> relisted =
+        transaction.snapshot().allFiles().collectAsList().stream()
+            .map(
+                addFile ->
+                    (Action)
+                        addFile.copy(
+                            addFile.path(),
+                            addFile.partitionValues(),
+                            addFile.size(),
+                            addFile.modificationTime(),
+                            false,
+                            addFile.stats(),
+                            addFile.tags(),
+                            addFile.deletionVector()))
+            .collect(Collectors.toList());
+    transaction.commit(
+        JavaConverters.asScalaBufferConverter(relisted).asScala().toSeq(),
+        DeltaOperations.ManualUpdate$.MODULE$);
   }
 
   public long getNumRows() {

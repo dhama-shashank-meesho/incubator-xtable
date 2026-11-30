@@ -77,6 +77,11 @@ public class IcebergConversionTarget implements ConversionTarget {
   // everything past retention, so it leaves no orphan files. 0 expires on every commit.
   private static final Duration DEFAULT_SNAPSHOT_EXPIRY_INTERVAL =
       Duration.ofMinutes(Long.getLong("xtable.iceberg.snapshotExpiryIntervalMinutes", 60));
+  // When true, a sync's commit fails if another writer added data files after the snapshot this
+  // target started from, instead of listing the files both syncs added twice. See
+  // ConcurrentCommitCheck.
+  private static final boolean DEFAULT_VALIDATE_CONCURRENT_COMMITS =
+      Boolean.getBoolean("xtable.iceberg.validateConcurrentCommits");
   private IcebergSchemaExtractor schemaExtractor;
   private IcebergSchemaSync schemaSync;
   private IcebergPartitionSpecExtractor partitionSpecExtractor;
@@ -91,6 +96,14 @@ public class IcebergConversionTarget implements ConversionTarget {
   private Duration snapshotExpiryInterval = DEFAULT_SNAPSHOT_EXPIRY_INTERVAL;
   // when this target last expired snapshots; null until its first commit
   private Instant lastSnapshotExpiry;
+  private boolean validateConcurrentCommits = DEFAULT_VALIDATE_CONCURRENT_COMMITS;
+  // The snapshot this target's next commit builds on: the one current when the table was loaded,
+  // which the sync state read through getTableMetadata comes from, then each snapshot this target
+  // committed. Kept here because the table reloads from storage after a commit and would otherwise
+  // take in another writer's snapshot as its base. null while the table has no snapshot.
+  private Long syncBaseSnapshotId;
+  // The snapshot the current transaction adds; becomes syncBaseSnapshotId once committed
+  private Long pendingSnapshotId;
   private Transaction transaction;
   private Table table;
   private InternalTable internalTableState;
@@ -150,6 +163,8 @@ public class IcebergConversionTarget implements ConversionTarget {
     }
     // Clear any corrupted state before using the conversion target
     rollbackCorruptCommits();
+    syncBaseSnapshotId = table == null ? null : currentSnapshotId(table);
+    pendingSnapshotId = null;
   }
 
   @Override
@@ -292,7 +307,9 @@ public class IcebergConversionTarget implements ConversionTarget {
         partitionedDataFiles,
         transaction.table().schema(),
         transaction.table().spec(),
-        tableSyncMetadata);
+        tableSyncMetadata,
+        commitCheck());
+    pendingSnapshotId = currentSnapshotId(transaction.table());
   }
 
   @Override
@@ -305,7 +322,9 @@ public class IcebergConversionTarget implements ConversionTarget {
             transaction.table().schema(),
             transaction.table().spec(),
             tableSyncMetadata);
-    if (!appended) {
+    if (appended) {
+      pendingSnapshotId = currentSnapshotId(transaction.table());
+    } else {
       ConversionTarget.super.streamFilesForSnapshot(files);
     }
   }
@@ -317,7 +336,20 @@ public class IcebergConversionTarget implements ConversionTarget {
         internalFilesDiff,
         transaction.table().schema(),
         transaction.table().spec(),
-        tableSyncMetadata);
+        tableSyncMetadata,
+        commitCheck());
+    pendingSnapshotId = currentSnapshotId(transaction.table());
+  }
+
+  private ConcurrentCommitCheck commitCheck() {
+    return validateConcurrentCommits
+        ? ConcurrentCommitCheck.noDataAddedSince(syncBaseSnapshotId)
+        : ConcurrentCommitCheck.NONE;
+  }
+
+  private static Long currentSnapshotId(Table table) {
+    Snapshot snapshot = table.currentSnapshot();
+    return snapshot == null ? null : snapshot.snapshotId();
   }
 
   @Override
@@ -340,12 +372,22 @@ public class IcebergConversionTarget implements ConversionTarget {
           Duration.between(now, Instant.now()).toMillis());
     }
     transaction.commitTransaction();
+    if (pendingSnapshotId != null) {
+      // A retried commit re-applies the same snapshot id, so this is the snapshot now in the table.
+      syncBaseSnapshotId = pendingSnapshotId;
+      pendingSnapshotId = null;
+    }
     if (expireSnapshots) {
       lastSnapshotExpiry = now;
     }
     transaction = null;
     internalTableState = null;
     tableSyncMetadata = null;
+  }
+
+  @VisibleForTesting
+  void setValidateConcurrentCommits(boolean validateConcurrentCommits) {
+    this.validateConcurrentCommits = validateConcurrentCommits;
   }
 
   @VisibleForTesting

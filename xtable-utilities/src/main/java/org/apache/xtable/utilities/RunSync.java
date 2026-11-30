@@ -90,6 +90,7 @@ public class RunSync {
   private static final String ICEBERG_CATALOG_CONFIG_PATH = "i";
   private static final String CONTINUOUS_MODE = "m";
   private static final String CONTINUOUS_MODE_INTERVAL = "t";
+  private static final String FULL_SYNC = "f";
   private static final String HELP_OPTION = "h";
 
   /**
@@ -139,6 +140,13 @@ public class RunSync {
               "continuousModeInterval",
               true,
               "The interval in seconds to schedule the loop. Requires --continuousMode to be set. Defaults to 5 seconds.")
+          .addOption(
+              FULL_SYNC,
+              "fullSync",
+              false,
+              "Syncs the full source snapshot instead of the commits since the last sync. Files the "
+                  + "target lacks are added, files the source no longer has are removed, and a "
+                  + "file the target lists more than once is listed once.")
           .addOption(HELP_OPTION, "help", false, "Displays help information to run this utility");
 
   static SourceTable sourceTableBuilder(
@@ -185,7 +193,8 @@ public class RunSync {
       CatalogConfig catalogConfig,
       Configuration hadoopConf,
       ConversionSourceProvider conversionSourceProvider,
-      Map<String, String> sourceConfiguration) {
+      Map<String, String> sourceConfiguration,
+      SyncMode syncMode) {
     ConversionController conversionController = new ConversionController(hadoopConf);
     for (DatasetConfig.Table table : datasetConfig.getDatasets()) {
       log.info(
@@ -225,7 +234,7 @@ public class RunSync {
           ConversionConfig.builder()
               .sourceTable(sourceTable)
               .targetTables(targetTables)
-              .syncMode(SyncMode.INCREMENTAL)
+              .syncMode(syncMode)
               .build();
       try {
         if (hmsSource != null) {
@@ -453,7 +462,8 @@ public class RunSync {
         catalogConfig,
         hadoopConf,
         conversionSourceProvider,
-        getSourceConfiguration(conversionProviderConfigpath, datasetConfig));
+        getSourceConfiguration(conversionProviderConfigpath, datasetConfig),
+        cmd.hasOption(FULL_SYNC) ? SyncMode.FULL : SyncMode.INCREMENTAL);
   }
 
   static byte[] getCustomConfigurations(String Configpath) throws IOException {
