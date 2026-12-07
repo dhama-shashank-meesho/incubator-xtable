@@ -20,17 +20,37 @@ package org.apache.xtable.utilities;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.Paths;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 
+import org.apache.hadoop.conf.Configuration;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+
+import org.apache.iceberg.BaseMetastoreTableOperations;
+import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
+import org.apache.iceberg.DataFiles;
+import org.apache.iceberg.HasTableOperations;
+import org.apache.iceberg.PartitionSpec;
+import org.apache.iceberg.Schema;
+import org.apache.iceberg.Table;
+import org.apache.iceberg.TableMetadata;
+import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.hadoop.HadoopFileIO;
+import org.apache.iceberg.hadoop.HadoopTables;
+import org.apache.iceberg.io.FileIO;
+import org.apache.iceberg.types.Types;
 
 import org.apache.xtable.utilities.CheckIcebergCopies.Result;
 import org.apache.xtable.utilities.CheckIcebergCopies.Status;
@@ -140,5 +160,97 @@ class TestCheckIcebergCopies {
                 result, counts(1, 1L, 1, 1).table(tables.get(1)).status(Status.SKIPPED).build()),
             1.0);
     assertEquals(1, summary.get("not_ok"));
+  }
+
+  @Test
+  void readsTheNewestMetadataOfACatalogCommittedCopy(@TempDir Path dir) throws Exception {
+    Configuration conf = new Configuration();
+    String location = dir.resolve("events").toString();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    Table hadoop = new HadoopTables(conf).create(schema, PartitionSpec.unpartitioned(), location);
+    hadoop.newAppend().appendFile(dataFile(location, "a")).commit();
+    CheckIcebergCopies checker = new CheckIcebergCopies(conf);
+    assertEquals(
+        hadoop.currentSnapshot().snapshotId(),
+        checker.loadIceberg(location).currentSnapshot().snapshotId());
+
+    // Later commits go through a catalog, as with the HMS REST catalog: NNNNN-<uuid> files.
+    CatalogOperations catalogOps =
+        new CatalogOperations(new HadoopFileIO(conf), location + "/metadata/v2.metadata.json");
+    Table catalog = new BaseTable(catalogOps, "events");
+    catalog.newAppend().appendFile(dataFile(location, "b")).commit();
+    catalog.newAppend().appendFile(dataFile(location, "c")).commit();
+    assertTrue(catalogOps.pointer.contains("/metadata/00001-"));
+
+    Table loaded = checker.loadIceberg(location);
+    assertEquals(catalog.currentSnapshot().snapshotId(), loaded.currentSnapshot().snapshotId());
+    assertTrue(
+        ((HasTableOperations) loaded)
+            .operations()
+            .current()
+            .metadataFileLocation()
+            .endsWith(catalogOps.pointer));
+    // version-hint.text still names v2, so HadoopTables reads the state before the catalog.
+    assertEquals(
+        hadoop.currentSnapshot().snapshotId(),
+        new HadoopTables(conf).load(location).currentSnapshot().snapshotId());
+
+    // Old vN files deleted by write.metadata.delete-after-commit: HadoopTables fails, we do not.
+    Files.delete(dir.resolve("events/metadata/v1.metadata.json"));
+    Files.delete(dir.resolve("events/metadata/v2.metadata.json"));
+    assertEquals(
+        catalog.currentSnapshot().snapshotId(),
+        checker.loadIceberg(location).currentSnapshot().snapshotId());
+
+    // Two files with the latest number: the current one cannot be told from the files alone.
+    Path current = Paths.get(catalogOps.pointer);
+    Files.copy(current, current.resolveSibling("00001-" + UUID.randomUUID() + ".metadata.json"));
+    assertThrows(IllegalStateException.class, () -> checker.loadIceberg(location));
+  }
+
+  @Test
+  void reportsNoIcebergWithoutMetadata(@TempDir Path dir) {
+    assertThrows(
+        NoSuchTableException.class,
+        () -> new CheckIcebergCopies(new Configuration()).loadIceberg(dir.toString()));
+  }
+
+  private static DataFile dataFile(String location, String name) {
+    return DataFiles.builder(PartitionSpec.unpartitioned())
+        .withPath(location + "/" + name + ".parquet")
+        .withFileSizeInBytes(10)
+        .withRecordCount(1)
+        .build();
+  }
+
+  /** A catalog that keeps its pointer in memory and writes metadata as catalogs do. */
+  private static class CatalogOperations extends BaseMetastoreTableOperations {
+    private final FileIO io;
+    private String pointer;
+
+    CatalogOperations(FileIO io, String pointer) {
+      this.io = io;
+      this.pointer = pointer;
+    }
+
+    @Override
+    protected String tableName() {
+      return "events";
+    }
+
+    @Override
+    public FileIO io() {
+      return io;
+    }
+
+    @Override
+    protected void doRefresh() {
+      refreshFromMetadataLocation(pointer);
+    }
+
+    @Override
+    protected void doCommit(TableMetadata base, TableMetadata metadata) {
+      pointer = writeNewMetadataIfRequired(base == null, metadata);
+    }
   }
 }

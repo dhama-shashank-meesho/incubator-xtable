@@ -19,6 +19,7 @@
 package org.apache.xtable.utilities;
 
 import java.io.BufferedReader;
+import java.io.FileNotFoundException;
 import java.io.IOException;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
@@ -54,12 +55,19 @@ import org.apache.commons.cli.HelpFormatter;
 import org.apache.commons.cli.Options;
 import org.apache.commons.cli.ParseException;
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FileStatus;
+import org.apache.hadoop.fs.FileSystem;
+import org.apache.hadoop.fs.Path;
 
+import org.apache.iceberg.BaseTable;
 import org.apache.iceberg.FileScanTask;
+import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
 import org.apache.iceberg.Snapshot;
+import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
 import org.apache.iceberg.exceptions.NoSuchTableException;
+import org.apache.iceberg.hadoop.HadoopFileIO;
 import org.apache.iceberg.hadoop.HadoopTables;
 import org.apache.iceberg.io.CloseableIterable;
 
@@ -141,8 +149,16 @@ public class CheckIcebergCopies {
           "missing_paths",
           "extra_paths",
           "iceberg_snapshot_id",
+          "metadata_file",
           "seconds",
           "error");
+  /** Metadata written by a catalog commit: {@code 00042-<uuid>.metadata.json}. */
+  private static final Pattern CATALOG_METADATA =
+      Pattern.compile("(\\d+)-[0-9a-fA-F-]{36}(\\.gz)?\\.metadata\\.json(\\.gz)?");
+  /** Metadata written by HadoopTables: {@code v42.metadata.json}. */
+  private static final Pattern HADOOP_METADATA =
+      Pattern.compile("v(\\d+)(\\.gz)?\\.metadata\\.json(\\.gz)?");
+
   private static final Pattern NUM_RECORDS = Pattern.compile("\"numRecords\"\\s*:\\s*(\\d+)");
   private static final ObjectMapper JSON =
       new ObjectMapper().enable(SerializationFeature.INDENT_OUTPUT);
@@ -180,6 +196,7 @@ public class CheckIcebergCopies {
     Long missingPaths;
     Long extraPaths;
     Long icebergSnapshotId;
+    String metadataFile;
     double seconds;
     String error;
 
@@ -340,7 +357,7 @@ public class CheckIcebergCopies {
 
     Table iceberg;
     try {
-      iceberg = new HadoopTables(hadoopConf).load(basePath);
+      iceberg = loadIceberg(basePath);
     } catch (NoSuchTableException e) {
       return result.status(Status.NO_ICEBERG).error(e.getMessage()).build();
     }
@@ -348,7 +365,9 @@ public class CheckIcebergCopies {
     if (snapshot == null) {
       return result.status(Status.NO_ICEBERG).error("the Iceberg table has no snapshot").build();
     }
-    result.icebergSnapshotId(snapshot.snapshotId());
+    result
+        .icebergSnapshotId(snapshot.snapshotId())
+        .metadataFile(((HasTableOperations) iceberg).operations().current().metadataFileLocation());
     Optional<TableSyncMetadata> syncState =
         Optional.ofNullable(snapshot.summary().get(TableSyncMetadata.XTABLE_METADATA))
             .flatMap(TableSyncMetadata::fromJson);
@@ -420,6 +439,66 @@ public class CheckIcebergCopies {
   }
 
   /** Live data file entries and rows of the snapshot, from the counts in its manifest list. */
+  /**
+   * Loads the current metadata of the Iceberg copy at {@code basePath}.
+   *
+   * <p>A copy committed through a catalog (the HMS REST catalog) gets {@code
+   * NNNNN-<uuid>.metadata.json} files and its {@code version-hint.text} no longer moves; once
+   * enough catalog commits pass, the {@code vN.metadata.json} the hint names is deleted.
+   * HadoopTables then reads the state from before the switch, or fails. So when catalog-named files
+   * exist, the one with the highest number is read, unless a {@code vN} file was written after it.
+   */
+  @VisibleForTesting
+  Table loadIceberg(String basePath) throws IOException {
+    Path metadataDir = new Path(basePath, "metadata");
+    FileStatus[] files;
+    try {
+      FileSystem fs = metadataDir.getFileSystem(hadoopConf);
+      files = fs.listStatus(metadataDir, path -> path.getName().contains(".metadata.json"));
+    } catch (FileNotFoundException e) {
+      files = new FileStatus[0];
+    }
+    List<FileStatus> latestCatalog = new ArrayList<>();
+    long latestSequence = -1;
+    FileStatus latestHadoop = null;
+    long latestVersion = -1;
+    for (FileStatus file : files) {
+      String name = file.getPath().getName();
+      Matcher catalog = CATALOG_METADATA.matcher(name);
+      Matcher hadoop = HADOOP_METADATA.matcher(name);
+      if (catalog.matches()) {
+        long sequence = Long.parseLong(catalog.group(1));
+        if (sequence > latestSequence) {
+          latestSequence = sequence;
+          latestCatalog.clear();
+        }
+        if (sequence == latestSequence) {
+          latestCatalog.add(file);
+        }
+      } else if (hadoop.matches() && Long.parseLong(hadoop.group(1)) > latestVersion) {
+        latestVersion = Long.parseLong(hadoop.group(1));
+        latestHadoop = file;
+      }
+    }
+    if (latestCatalog.isEmpty()
+        || (latestHadoop != null
+            && latestHadoop.getModificationTime() > latestCatalog.get(0).getModificationTime())) {
+      return new HadoopTables(hadoopConf).load(basePath);
+    }
+    if (latestCatalog.size() > 1) {
+      throw new IllegalStateException(
+          "more than one metadata file numbered "
+              + latestSequence
+              + ", cannot tell which is current: "
+              + latestCatalog.stream()
+                  .map(file -> file.getPath().getName())
+                  .collect(Collectors.joining(" ")));
+    }
+    String location = latestCatalog.get(0).getPath().toString();
+    return new BaseTable(
+        new StaticTableOperations(location, new HadoopFileIO(hadoopConf)), basePath);
+  }
+
   private static long[] icebergCounts(Table iceberg, Snapshot snapshot) throws IOException {
     long entries = 0;
     long rows = 0;
@@ -558,6 +637,7 @@ public class CheckIcebergCopies {
         values.add(text(result.getMissingPaths()));
         values.add(text(result.getExtraPaths()));
         values.add(text(result.getIcebergSnapshotId()));
+        values.add(text(result.getMetadataFile()));
         values.add(String.format("%.1f", result.getSeconds()));
         values.add(csvSafe(result.getError()));
         out.println(String.join(",", values));
