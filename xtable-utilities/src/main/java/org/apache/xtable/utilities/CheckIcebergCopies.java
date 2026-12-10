@@ -27,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -158,6 +159,12 @@ public class CheckIcebergCopies {
   /** Metadata written by HadoopTables: {@code v42.metadata.json}. */
   private static final Pattern HADOOP_METADATA =
       Pattern.compile("v(\\d+)(\\.gz)?\\.metadata\\.json(\\.gz)?");
+
+  /** Orders metadata files by when they were written; catalog files win a tie, then numbers. */
+  private static final Comparator<FileStatus> WRITTEN_LATER =
+      Comparator.comparingLong(FileStatus::getModificationTime)
+          .thenComparing(CheckIcebergCopies::isCatalogMetadata)
+          .thenComparingLong(CheckIcebergCopies::metadataNumber);
 
   private static final Pattern NUM_RECORDS = Pattern.compile("\"numRecords\"\\s*:\\s*(\\d+)");
   private static final ObjectMapper JSON =
@@ -445,8 +452,11 @@ public class CheckIcebergCopies {
    * <p>A copy committed through a catalog (the HMS REST catalog) gets {@code
    * NNNNN-<uuid>.metadata.json} files and its {@code version-hint.text} no longer moves; once
    * enough catalog commits pass, the {@code vN.metadata.json} the hint names is deleted.
-   * HadoopTables then reads the state from before the switch, or fails. So when catalog-named files
-   * exist, the one with the highest number is read, unless a {@code vN} file was written after it.
+   * HadoopTables then reads the state from before the switch, or fails. So the metadata file
+   * written last is read: each commit writes its file just before it commits. Numbers are not
+   * compared first, because a copy can keep catalog-named files from an earlier period whose
+   * numbers are higher than the current ones (platinum.catalog_funnel_metrics: 01795 from July next
+   * to 00119 from December).
    */
   @VisibleForTesting
   Table loadIceberg(String basePath) throws IOException {
@@ -458,45 +468,35 @@ public class CheckIcebergCopies {
     } catch (FileNotFoundException e) {
       files = new FileStatus[0];
     }
-    List<FileStatus> latestCatalog = new ArrayList<>();
-    long latestSequence = -1;
-    FileStatus latestHadoop = null;
-    long latestVersion = -1;
+    FileStatus latest = null;
     for (FileStatus file : files) {
-      String name = file.getPath().getName();
-      Matcher catalog = CATALOG_METADATA.matcher(name);
-      Matcher hadoop = HADOOP_METADATA.matcher(name);
-      if (catalog.matches()) {
-        long sequence = Long.parseLong(catalog.group(1));
-        if (sequence > latestSequence) {
-          latestSequence = sequence;
-          latestCatalog.clear();
-        }
-        if (sequence == latestSequence) {
-          latestCatalog.add(file);
-        }
-      } else if (hadoop.matches() && Long.parseLong(hadoop.group(1)) > latestVersion) {
-        latestVersion = Long.parseLong(hadoop.group(1));
-        latestHadoop = file;
+      if (metadataNumber(file) >= 0
+          && (latest == null || WRITTEN_LATER.compare(file, latest) > 0)) {
+        latest = file;
       }
     }
-    if (latestCatalog.isEmpty()
-        || (latestHadoop != null
-            && latestHadoop.getModificationTime() > latestCatalog.get(0).getModificationTime())) {
+    if (latest == null || !isCatalogMetadata(latest)) {
       return new HadoopTables(hadoopConf).load(basePath);
     }
-    if (latestCatalog.size() > 1) {
-      throw new IllegalStateException(
-          "more than one metadata file numbered "
-              + latestSequence
-              + ", cannot tell which is current: "
-              + latestCatalog.stream()
-                  .map(file -> file.getPath().getName())
-                  .collect(Collectors.joining(" ")));
-    }
-    String location = latestCatalog.get(0).getPath().toString();
     return new BaseTable(
-        new StaticTableOperations(location, new HadoopFileIO(hadoopConf)), basePath);
+        new StaticTableOperations(latest.getPath().toString(), new HadoopFileIO(hadoopConf)),
+        basePath);
+  }
+
+  private static boolean isCatalogMetadata(FileStatus file) {
+    return CATALOG_METADATA.matcher(file.getPath().getName()).matches();
+  }
+
+  /** The number in a metadata file name, or -1 when it is not a metadata file. */
+  private static long metadataNumber(FileStatus file) {
+    String name = file.getPath().getName();
+    for (Pattern pattern : Arrays.asList(CATALOG_METADATA, HADOOP_METADATA)) {
+      Matcher matcher = pattern.matcher(name);
+      if (matcher.matches()) {
+        return Long.parseLong(matcher.group(1));
+      }
+    }
+    return -1;
   }
 
   private static long[] icebergCounts(Table iceberg, Snapshot snapshot) throws IOException {

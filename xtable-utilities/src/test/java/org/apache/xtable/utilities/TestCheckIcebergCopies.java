@@ -25,7 +25,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.Paths;
+import java.nio.file.attribute.FileTime;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashMap;
@@ -181,6 +181,11 @@ class TestCheckIcebergCopies {
     catalog.newAppend().appendFile(dataFile(location, "b")).commit();
     catalog.newAppend().appendFile(dataFile(location, "c")).commit();
     assertTrue(catalogOps.pointer.contains("/metadata/00001-"));
+    // A catalog file left from an earlier period: a higher number, but written long before.
+    Path metadataDir = dir.resolve("events/metadata");
+    Path leftover = metadataDir.resolve("01795-" + UUID.randomUUID() + ".metadata.json");
+    Files.copy(metadataDir.resolve("v2.metadata.json"), leftover);
+    Files.setLastModifiedTime(leftover, FileTime.fromMillis(0));
 
     Table loaded = checker.loadIceberg(location);
     assertEquals(catalog.currentSnapshot().snapshotId(), loaded.currentSnapshot().snapshotId());
@@ -196,16 +201,11 @@ class TestCheckIcebergCopies {
         new HadoopTables(conf).load(location).currentSnapshot().snapshotId());
 
     // Old vN files deleted by write.metadata.delete-after-commit: HadoopTables fails, we do not.
-    Files.delete(dir.resolve("events/metadata/v1.metadata.json"));
-    Files.delete(dir.resolve("events/metadata/v2.metadata.json"));
+    Files.delete(metadataDir.resolve("v1.metadata.json"));
+    Files.delete(metadataDir.resolve("v2.metadata.json"));
     assertEquals(
         catalog.currentSnapshot().snapshotId(),
         checker.loadIceberg(location).currentSnapshot().snapshotId());
-
-    // Two files with the latest number: the current one cannot be told from the files alone.
-    Path current = Paths.get(catalogOps.pointer);
-    Files.copy(current, current.resolveSibling("00001-" + UUID.randomUUID() + ".metadata.json"));
-    assertThrows(IllegalStateException.class, () -> checker.loadIceberg(location));
   }
 
   @Test
