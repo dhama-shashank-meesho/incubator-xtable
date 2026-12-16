@@ -34,6 +34,12 @@ import java.util.Map;
 import java.util.UUID;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.parquet.example.data.Group;
+import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.hadoop.ParquetWriter;
+import org.apache.parquet.hadoop.example.ExampleParquetWriter;
+import org.apache.parquet.schema.MessageType;
+import org.apache.parquet.schema.MessageTypeParser;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
@@ -54,6 +60,7 @@ import org.apache.iceberg.types.Types;
 
 import org.apache.xtable.utilities.CheckIcebergCopies.Result;
 import org.apache.xtable.utilities.CheckIcebergCopies.Status;
+import org.apache.xtable.utilities.CheckIcebergCopies.ZeroRowCounts;
 
 class TestCheckIcebergCopies {
 
@@ -74,6 +81,15 @@ class TestCheckIcebergCopies {
     assertEquals(Status.ROWS_DIFF, CheckIcebergCopies.classify(counts(3, 30L, 3, 31).build()));
     // Delta files without stats leave the row count unknown: only the files are compared.
     assertEquals(Status.OK, CheckIcebergCopies.classify(counts(3, null, 3, 31).build()));
+    // Entries recorded with 0 rows whose footers hold rows are hidden from filtered queries.
+    assertEquals(
+        Status.ZERO_ROWS,
+        CheckIcebergCopies.classify(
+            counts(3, null, 3, 31).zeroRowEntries(2L).zeroRowFilesWithRows(1L).build()));
+    assertEquals(
+        Status.OK,
+        CheckIcebergCopies.classify(
+            counts(3, null, 3, 31).zeroRowEntries(1L).zeroRowFilesWithRows(0L).build()));
   }
 
   @Test
@@ -209,6 +225,33 @@ class TestCheckIcebergCopies {
   }
 
   @Test
+  void readsTheFootersOfZeroRowEntries(@TempDir Path dir) throws Exception {
+    Configuration conf = new Configuration();
+    String location = dir.resolve("events").toString();
+    Schema schema = new Schema(Types.NestedField.required(1, "id", Types.LongType.get()));
+    Table table = new HadoopTables(conf).create(schema, PartitionSpec.unpartitioned(), location);
+    table
+        .newAppend()
+        // Synced without stats: 0 rows recorded for a file holding 3.
+        .appendFile(dataFile(location, "hidden", parquetFile(conf, location, "hidden", 3), 0))
+        // A file that is really empty.
+        .appendFile(dataFile(location, "empty", parquetFile(conf, location, "empty", 0), 0))
+        .appendFile(dataFile(location, "counted", parquetFile(conf, location, "counted", 2), 2))
+        // Recorded with 0 rows, but its file is gone.
+        .appendFile(dataFile(location, "gone", 10, 0))
+        .commit();
+
+    ZeroRowCounts counts =
+        new CheckIcebergCopies(conf).zeroRowCounts(table, table.currentSnapshot());
+    assertEquals(new ZeroRowCounts(3, 2, 1, 3, 1), counts);
+    // Only the first footers are read when there are more entries than the limit.
+    ZeroRowCounts limited =
+        new CheckIcebergCopies(conf, 1).zeroRowCounts(table, table.currentSnapshot());
+    assertEquals(3, limited.getEntries());
+    assertEquals(1, limited.getFootersRead() + limited.getUnreadable());
+  }
+
+  @Test
   void reportsNoIcebergWithoutMetadata(@TempDir Path dir) {
     assertThrows(
         NoSuchTableException.class,
@@ -216,11 +259,30 @@ class TestCheckIcebergCopies {
   }
 
   private static DataFile dataFile(String location, String name) {
+    return dataFile(location, name, 10, 1);
+  }
+
+  private static DataFile dataFile(String location, String name, long size, long recordCount) {
     return DataFiles.builder(PartitionSpec.unpartitioned())
         .withPath(location + "/" + name + ".parquet")
-        .withFileSizeInBytes(10)
-        .withRecordCount(1)
+        .withFileSizeInBytes(size)
+        .withRecordCount(recordCount)
         .build();
+  }
+
+  /** Writes {@code location/name.parquet} with {@code rows} rows and returns its size. */
+  private static long parquetFile(Configuration conf, String location, String name, int rows)
+      throws Exception {
+    MessageType type = MessageTypeParser.parseMessageType("message m { required int64 id; }");
+    org.apache.hadoop.fs.Path path = new org.apache.hadoop.fs.Path(location, name + ".parquet");
+    try (ParquetWriter<Group> writer =
+        ExampleParquetWriter.builder(path).withType(type).withConf(conf).build()) {
+      SimpleGroupFactory groups = new SimpleGroupFactory(type);
+      for (long i = 0; i < rows; i++) {
+        writer.write(groups.newGroup().append("id", i));
+      }
+    }
+    return path.getFileSystem(conf).getFileStatus(path).getLen();
   }
 
   /** A catalog that keeps its pointer in memory and writes metadata as catalogs do. */

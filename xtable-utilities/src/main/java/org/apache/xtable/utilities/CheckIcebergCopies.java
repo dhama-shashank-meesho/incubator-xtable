@@ -61,9 +61,12 @@ import org.apache.hadoop.fs.FileSystem;
 import org.apache.hadoop.fs.Path;
 
 import org.apache.iceberg.BaseTable;
+import org.apache.iceberg.DataFile;
 import org.apache.iceberg.FileScanTask;
 import org.apache.iceberg.HasTableOperations;
 import org.apache.iceberg.ManifestFile;
+import org.apache.iceberg.ManifestFiles;
+import org.apache.iceberg.ManifestReader;
 import org.apache.iceberg.Snapshot;
 import org.apache.iceberg.StaticTableOperations;
 import org.apache.iceberg.Table;
@@ -88,6 +91,7 @@ import io.delta.kernel.utils.CloseableIterator;
 
 import org.apache.xtable.delta.DeltaPathUtils;
 import org.apache.xtable.model.metadata.TableSyncMetadata;
+import org.apache.xtable.parquet.ParquetMetadataExtractor;
 
 /**
  * Compares XTable's Iceberg copies with their Delta source tables.
@@ -98,6 +102,10 @@ import org.apache.xtable.model.metadata.TableSyncMetadata;
  * of the snapshot (one small file); the Delta counts come from delta-kernel, without Spark. A table
  * whose counts differ is checked again path by path, to tell repeated entries from missing or extra
  * files.
+ *
+ * <p>When some Delta files have no stats the row counts cannot be compared, so the Iceberg entries
+ * recorded with 0 rows are checked against their Parquet footers instead: query engines skip such
+ * entries whenever a query has a filter, which hides the rows of a file that is not empty.
  *
  * <pre>
  * java -cp xtable.jar org.apache.xtable.utilities.CheckIcebergCopies \
@@ -121,6 +129,8 @@ public class CheckIcebergCopies {
     EXTRA,
     /** Same data files, different row counts. */
     ROWS_DIFF,
+    /** The Iceberg copy records files as 0 rows whose Parquet footers hold rows. */
+    ZERO_ROWS,
     /** The counts differ and the path-by-path check did not run or did not explain it. */
     COUNT_DIFF,
     NO_ICEBERG,
@@ -149,6 +159,11 @@ public class CheckIcebergCopies {
           "repeated_paths",
           "missing_paths",
           "extra_paths",
+          "delta_files_without_stats",
+          "zero_row_entries",
+          "zero_row_footers_read",
+          "zero_row_files_with_rows",
+          "hidden_rows",
           "iceberg_snapshot_id",
           "metadata_file",
           "seconds",
@@ -183,6 +198,11 @@ public class CheckIcebergCopies {
               true,
               "auto (default): check path by path when counts differ; always; never")
           .addOption("m", "timeoutMinutes", true, "Per-table time limit (default 60)")
+          .addOption(
+              "z",
+              "zeroRowFooterLimit",
+              true,
+              "Footers of 0-row entries read per table (default 5000)")
           .addOption("p", "hadoopConfig", true, "Hadoop config xml overriding the defaults")
           .addOption("h", "help", false, "Displays this help");
 
@@ -202,6 +222,11 @@ public class CheckIcebergCopies {
     Long repeatedPaths;
     Long missingPaths;
     Long extraPaths;
+    Long deltaFilesWithoutStats;
+    Long zeroRowEntries;
+    Long zeroRowFootersRead;
+    Long zeroRowFilesWithRows;
+    Long hiddenRows;
     Long icebergSnapshotId;
     String metadataFile;
     double seconds;
@@ -219,10 +244,26 @@ public class CheckIcebergCopies {
     }
   }
 
+  /** What the Parquet footers of the entries recorded with 0 rows hold. */
+  @Value
+  static class ZeroRowCounts {
+    long entries;
+    long footersRead;
+    long filesWithRows;
+    long hiddenRows;
+    long unreadable;
+  }
+
   private final Configuration hadoopConf;
+  private final int zeroRowFooterLimit;
 
   CheckIcebergCopies(Configuration hadoopConf) {
+    this(hadoopConf, 5000);
+  }
+
+  CheckIcebergCopies(Configuration hadoopConf, int zeroRowFooterLimit) {
     this.hadoopConf = hadoopConf;
+    this.zeroRowFooterLimit = zeroRowFooterLimit;
   }
 
   public static void main(String[] args) throws Exception {
@@ -247,7 +288,7 @@ public class CheckIcebergCopies {
     List<Map<String, String>> tables = readTables(cmd.getOptionValue("t"));
     long start = System.nanoTime();
     List<Result> results =
-        new CheckIcebergCopies(hadoopConf)
+        new CheckIcebergCopies(hadoopConf, Integer.parseInt(cmd.getOptionValue("z", "5000")))
             .checkAll(
                 tables,
                 Integer.parseInt(cmd.getOptionValue("n", "16")),
@@ -409,7 +450,7 @@ public class CheckIcebergCopies {
     String pathPrefix = delta.getPath(engine);
     long[] deltaFiles = {0};
     long[] deltaRows = {0};
-    boolean[] rowsKnown = {true};
+    long[] withoutStats = {0};
     forEachDeltaFile(
         engine,
         deltaSnapshot,
@@ -417,7 +458,7 @@ public class CheckIcebergCopies {
           deltaFiles[0]++;
           Long numRecords = numRecords(addFile.getStatsJson().orElse(null));
           if (numRecords == null) {
-            rowsKnown[0] = false;
+            withoutStats[0]++;
           } else {
             deltaRows[0] += numRecords;
           }
@@ -425,7 +466,21 @@ public class CheckIcebergCopies {
             deltaPaths.add(DeltaPathUtils.getFullPathToFile(pathPrefix, addFile.getPath()));
           }
         });
-    result.deltaFiles(deltaFiles[0]).deltaRows(rowsKnown[0] ? deltaRows[0] : null);
+    result
+        .deltaFiles(deltaFiles[0])
+        .deltaRows(withoutStats[0] == 0 ? deltaRows[0] : null)
+        .deltaFilesWithoutStats(withoutStats[0]);
+    if (withoutStats[0] > 0) {
+      ZeroRowCounts zeroRows = zeroRowCounts(iceberg, snapshot);
+      result
+          .zeroRowEntries(zeroRows.getEntries())
+          .zeroRowFootersRead(zeroRows.getFootersRead())
+          .zeroRowFilesWithRows(zeroRows.getFilesWithRows())
+          .hiddenRows(zeroRows.getHiddenRows());
+      if (zeroRows.getUnreadable() > 0) {
+        result.error(zeroRows.getUnreadable() + " footer(s) of 0-row entries could not be read");
+      }
+    }
 
     if (byPath) {
       Map<String, Integer> entriesByPath = new HashMap<>();
@@ -445,7 +500,6 @@ public class CheckIcebergCopies {
     return built.toBuilder().status(classify(built)).build();
   }
 
-  /** Live data file entries and rows of the snapshot, from the counts in its manifest list. */
   /**
    * Loads the current metadata of the Iceberg copy at {@code basePath}.
    *
@@ -499,6 +553,52 @@ public class CheckIcebergCopies {
     return -1;
   }
 
+  /**
+   * Reads the Parquet footers of the snapshot's entries recorded with 0 rows, at most {@code
+   * zeroRowFooterLimit} of them. Delta files without stats used to be synced with 0 rows, and a
+   * footer that could not be read still gives 0.
+   */
+  @VisibleForTesting
+  ZeroRowCounts zeroRowCounts(Table iceberg, Snapshot snapshot) throws IOException {
+    long entries = 0;
+    long footersRead = 0;
+    long filesWithRows = 0;
+    long hiddenRows = 0;
+    long unreadable = 0;
+    for (ManifestFile manifest : snapshot.dataManifests(iceberg.io())) {
+      try (ManifestReader<DataFile> reader =
+          ManifestFiles.read(manifest, iceberg.io(), iceberg.specs())
+              .select(Arrays.asList("file_path", "record_count"))) {
+        for (DataFile file : reader) {
+          if (file.recordCount() != 0) {
+            continue;
+          }
+          entries++;
+          if (footersRead + unreadable >= zeroRowFooterLimit) {
+            continue;
+          }
+          try {
+            long rows =
+                ParquetMetadataExtractor.getInstance()
+                    .getRowCount(
+                        ParquetMetadataExtractor.getInstance()
+                            .readParquetMetadata(hadoopConf, new Path(file.path().toString())));
+            footersRead++;
+            if (rows > 0) {
+              filesWithRows++;
+              hiddenRows += rows;
+            }
+          } catch (Exception e) {
+            log.warn("Could not read the footer of {}: {}", file.path(), e.toString());
+            unreadable++;
+          }
+        }
+      }
+    }
+    return new ZeroRowCounts(entries, footersRead, filesWithRows, hiddenRows, unreadable);
+  }
+
+  /** Live data file entries and rows of the snapshot, from the counts in its manifest list. */
   private static long[] icebergCounts(Table iceberg, Snapshot snapshot) throws IOException {
     long entries = 0;
     long rows = 0;
@@ -573,6 +673,9 @@ public class CheckIcebergCopies {
     if (result.getDeltaRows() != null && !result.getDeltaRows().equals(result.getIcebergRows())) {
       return Status.ROWS_DIFF;
     }
+    if (result.getZeroRowFilesWithRows() != null && result.getZeroRowFilesWithRows() > 0) {
+      return Status.ZERO_ROWS;
+    }
     return Status.OK;
   }
 
@@ -636,6 +739,11 @@ public class CheckIcebergCopies {
         values.add(text(result.getRepeatedPaths()));
         values.add(text(result.getMissingPaths()));
         values.add(text(result.getExtraPaths()));
+        values.add(text(result.getDeltaFilesWithoutStats()));
+        values.add(text(result.getZeroRowEntries()));
+        values.add(text(result.getZeroRowFootersRead()));
+        values.add(text(result.getZeroRowFilesWithRows()));
+        values.add(text(result.getHiddenRows()));
         values.add(text(result.getIcebergSnapshotId()));
         values.add(text(result.getMetadataFile()));
         values.add(String.format("%.1f", result.getSeconds()));
@@ -677,6 +785,8 @@ public class CheckIcebergCopies {
                   entry.put("file_diff", diff(result.getIcebergEntries(), result.getDeltaFiles()));
                   entry.put("row_diff", diff(result.getIcebergRows(), result.getDeltaRows()));
                   entry.put("repeated_paths", result.getRepeatedPaths());
+                  entry.put("zero_row_files_with_rows", result.getZeroRowFilesWithRows());
+                  entry.put("hidden_rows", result.getHiddenRows());
                   entry.put("error", result.getError());
                   return entry;
                 })
