@@ -36,6 +36,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
@@ -202,7 +203,9 @@ public class CheckIcebergCopies {
               "z",
               "zeroRowFooterLimit",
               true,
-              "Footers of 0-row entries read per table (default 5000)")
+              "Footers of 0-row entries read per table (default 100000)")
+          .addOption(
+              "zt", "zeroRowFooterThreads", true, "Footers read at once per table (default 16)")
           .addOption("p", "hadoopConfig", true, "Hadoop config xml overriding the defaults")
           .addOption("h", "help", false, "Displays this help");
 
@@ -256,14 +259,16 @@ public class CheckIcebergCopies {
 
   private final Configuration hadoopConf;
   private final int zeroRowFooterLimit;
+  private final int zeroRowFooterThreads;
 
   CheckIcebergCopies(Configuration hadoopConf) {
-    this(hadoopConf, 5000);
+    this(hadoopConf, 100000, 4);
   }
 
-  CheckIcebergCopies(Configuration hadoopConf, int zeroRowFooterLimit) {
+  CheckIcebergCopies(Configuration hadoopConf, int zeroRowFooterLimit, int zeroRowFooterThreads) {
     this.hadoopConf = hadoopConf;
     this.zeroRowFooterLimit = zeroRowFooterLimit;
+    this.zeroRowFooterThreads = zeroRowFooterThreads;
   }
 
   public static void main(String[] args) throws Exception {
@@ -288,7 +293,10 @@ public class CheckIcebergCopies {
     List<Map<String, String>> tables = readTables(cmd.getOptionValue("t"));
     long start = System.nanoTime();
     List<Result> results =
-        new CheckIcebergCopies(hadoopConf, Integer.parseInt(cmd.getOptionValue("z", "5000")))
+        new CheckIcebergCopies(
+                hadoopConf,
+                Integer.parseInt(cmd.getOptionValue("z", "100000")),
+                Integer.parseInt(cmd.getOptionValue("zt", "16")))
             .checkAll(
                 tables,
                 Integer.parseInt(cmd.getOptionValue("n", "16")),
@@ -555,47 +563,72 @@ public class CheckIcebergCopies {
 
   /**
    * Reads the Parquet footers of the snapshot's entries recorded with 0 rows, at most {@code
-   * zeroRowFooterLimit} of them. Delta files without stats used to be synced with 0 rows, and a
-   * footer that could not be read still gives 0.
+   * zeroRowFooterLimit} of them, {@code zeroRowFooterThreads} at once. Delta files without stats
+   * used to be synced with 0 rows, and a footer that could not be read still gives 0.
    */
   @VisibleForTesting
   ZeroRowCounts zeroRowCounts(Table iceberg, Snapshot snapshot) throws IOException {
     long entries = 0;
-    long footersRead = 0;
-    long filesWithRows = 0;
-    long hiddenRows = 0;
-    long unreadable = 0;
+    List<String> paths = new ArrayList<>();
     for (ManifestFile manifest : snapshot.dataManifests(iceberg.io())) {
       try (ManifestReader<DataFile> reader =
           ManifestFiles.read(manifest, iceberg.io(), iceberg.specs())
               .select(Arrays.asList("file_path", "record_count"))) {
         for (DataFile file : reader) {
-          if (file.recordCount() != 0) {
-            continue;
-          }
-          entries++;
-          if (footersRead + unreadable >= zeroRowFooterLimit) {
-            continue;
-          }
-          try {
-            long rows =
-                ParquetMetadataExtractor.getInstance()
-                    .getRowCount(
-                        ParquetMetadataExtractor.getInstance()
-                            .readParquetMetadata(hadoopConf, new Path(file.path().toString())));
-            footersRead++;
-            if (rows > 0) {
-              filesWithRows++;
-              hiddenRows += rows;
+          if (file.recordCount() == 0) {
+            entries++;
+            if (paths.size() < zeroRowFooterLimit) {
+              paths.add(file.path().toString());
             }
-          } catch (Exception e) {
-            log.warn("Could not read the footer of {}: {}", file.path(), e.toString());
-            unreadable++;
           }
         }
       }
     }
-    return new ZeroRowCounts(entries, footersRead, filesWithRows, hiddenRows, unreadable);
+    if (paths.isEmpty()) {
+      return new ZeroRowCounts(entries, 0, 0, 0, 0);
+    }
+    ExecutorService pool = Executors.newFixedThreadPool(Math.max(1, zeroRowFooterThreads));
+    try {
+      List<Future<Long>> rows = new ArrayList<>();
+      for (String path : paths) {
+        rows.add(pool.submit(() -> footerRows(path)));
+      }
+      long footersRead = 0;
+      long filesWithRows = 0;
+      long hiddenRows = 0;
+      long unreadable = 0;
+      for (Future<Long> future : rows) {
+        Long count = future.get();
+        if (count == null) {
+          unreadable++;
+        } else {
+          footersRead++;
+          if (count > 0) {
+            filesWithRows++;
+            hiddenRows += count;
+          }
+        }
+      }
+      return new ZeroRowCounts(entries, footersRead, filesWithRows, hiddenRows, unreadable);
+    } catch (InterruptedException e) {
+      Thread.currentThread().interrupt();
+      throw new IOException("Interrupted reading footers", e);
+    } catch (ExecutionException e) {
+      throw new IOException(e.getCause());
+    } finally {
+      pool.shutdownNow();
+    }
+  }
+
+  /** Rows in the Parquet file at {@code path}, or null when its footer cannot be read. */
+  private Long footerRows(String path) {
+    try {
+      ParquetMetadataExtractor parquet = ParquetMetadataExtractor.getInstance();
+      return parquet.getRowCount(parquet.readParquetMetadata(hadoopConf, new Path(path)));
+    } catch (Exception e) {
+      log.warn("Could not read the footer of {}: {}", path, e.toString());
+      return null;
+    }
   }
 
   /** Live data file entries and rows of the snapshot, from the counts in its manifest list. */

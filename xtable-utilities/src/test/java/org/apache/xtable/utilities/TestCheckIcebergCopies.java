@@ -246,7 +246,7 @@ class TestCheckIcebergCopies {
     assertEquals(new ZeroRowCounts(3, 2, 1, 3, 1), counts);
     // Only the first footers are read when there are more entries than the limit.
     ZeroRowCounts limited =
-        new CheckIcebergCopies(conf, 1).zeroRowCounts(table, table.currentSnapshot());
+        new CheckIcebergCopies(conf, 1, 2).zeroRowCounts(table, table.currentSnapshot());
     assertEquals(3, limited.getEntries());
     assertEquals(1, limited.getFootersRead() + limited.getUnreadable());
   }
