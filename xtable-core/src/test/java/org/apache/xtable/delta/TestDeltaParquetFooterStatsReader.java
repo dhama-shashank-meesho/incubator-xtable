@@ -174,16 +174,30 @@ public class TestDeltaParquetFooterStatsReader {
   }
 
   @Test
-  void missingFileFailsInsteadOfZeroRows() {
+  void missingFileYieldsEmptyStats() {
+    // Nothing to hide: a file that no longer exists does not stop the table from syncing.
+    FileStats stats =
+        reader.readStats(
+            tempDir.resolve("missing.parquet").toString(),
+            Collections.singletonList(field("id", null, InternalType.LONG, null)));
+    assertEquals(0, stats.getNumRecords());
+    assertTrue(stats.getColumnStats().isEmpty());
+  }
+
+  @Test
+  void unreadableFooterFailsInsteadOfZeroRows() throws Exception {
     // A file recorded with 0 rows is skipped by query engines on filtered reads: fail instead.
+    java.nio.file.Path notParquet = tempDir.resolve("not.parquet");
+    java.nio.file.Files.write(notParquet, "not a parquet file".getBytes());
     ReadException e =
         assertThrows(
             ReadException.class,
             () ->
-                reader.readStats(
-                    tempDir.resolve("missing.parquet").toString(),
-                    Collections.singletonList(field("id", null, InternalType.LONG, null))));
-    assertTrue(e.getMessage().contains("after 1 attempt(s)"), e.getMessage());
+                new DeltaParquetFooterStatsReader(new Configuration(), -1, 2, 1)
+                    .readStats(
+                        notParquet.toString(),
+                        Collections.singletonList(field("id", null, InternalType.LONG, null))));
+    assertTrue(e.getMessage().contains("after 2 attempt(s)"), e.getMessage());
   }
 
   @Test

@@ -60,9 +60,11 @@ import org.apache.xtable.parquet.ParquetMetadataExtractor;
  * stats that cannot be read are dropped and the record count is kept.
  *
  * <p>A footer that cannot be read is retried ({@code xtable.delta.footerReadAttempts}, default 3)
- * and then fails the sync, unless the file does not exist. It is never synced with 0 rows: query
- * engines treat a file recorded with 0 rows as empty and skip it on any filtered query (Iceberg's
- * {@code InclusiveMetricsEvaluator}), which hides its rows.
+ * and then fails the sync; it is never synced with 0 rows, because query engines treat a file
+ * recorded with 0 rows as empty and skip it on any filtered query (Iceberg's {@code
+ * InclusiveMetricsEvaluator}), which would hide its rows. A file that no longer exists has no rows
+ * to hide: it is synced with 0 rows and a warning, as failing would stop the whole table from
+ * syncing over files Delta still lists but storage lost.
  *
  * <p>Column stats are kept for at most the first {@code xtable.delta.footerStatsMaxColumns}
  * (default 100, Iceberg's default for inferred metrics) leaf columns of the file in schema order;
@@ -110,6 +112,9 @@ class DeltaParquetFooterStatsReader {
 
   FileStats readStats(String fullPath, List<InternalField> fields) {
     ParquetMetadata footer = readFooter(fullPath);
+    if (footer == null) {
+      return FileStats.builder().columnStats(Collections.emptyList()).numRecords(0).build();
+    }
     long numRecords = footer.getBlocks().stream().mapToLong(BlockMetaData::getRowCount).sum();
     List<ColumnStat> columnStats;
     try {
@@ -124,13 +129,20 @@ class DeltaParquetFooterStatsReader {
     return FileStats.builder().columnStats(columnStats).numRecords(numRecords).build();
   }
 
+  /** The footer, or null when the file does not exist. */
   private ParquetMetadata readFooter(String fullPath) {
     for (int attempt = 1; ; attempt++) {
       try {
         return PARQUET_METADATA_EXTRACTOR.readParquetMetadata(conf, new Path(fullPath));
       } catch (RuntimeException e) {
-        boolean missing = ExceptionUtils.indexOfType(e, FileNotFoundException.class) >= 0;
-        if (missing || attempt >= readAttempts) {
+        if (ExceptionUtils.indexOfType(e, FileNotFoundException.class) >= 0) {
+          log.warn(
+              "Parquet file {} is listed by Delta without stats but does not exist; syncing it"
+                  + " with 0 rows",
+              fullPath);
+          return null;
+        }
+        if (attempt >= readAttempts) {
           throw new ReadException(
               String.format(
                   "Cannot read the Parquet footer of %s after %d attempt(s), and it has no Delta"
