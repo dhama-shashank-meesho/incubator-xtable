@@ -18,6 +18,7 @@
  
 package org.apache.xtable.delta;
 
+import java.io.FileNotFoundException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
@@ -30,6 +31,7 @@ import java.util.stream.Collectors;
 
 import lombok.extern.log4j.Log4j2;
 
+import org.apache.commons.lang3.exception.ExceptionUtils;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
 import org.apache.parquet.column.statistics.Statistics;
@@ -40,6 +42,7 @@ import org.apache.parquet.io.api.Binary;
 import org.apache.parquet.schema.LogicalTypeAnnotation;
 import org.apache.parquet.schema.PrimitiveType;
 
+import org.apache.xtable.exception.ReadException;
 import org.apache.xtable.model.schema.InternalField;
 import org.apache.xtable.model.stat.ColumnStat;
 import org.apache.xtable.model.stat.FileStats;
@@ -53,9 +56,13 @@ import org.apache.xtable.parquet.ParquetMetadataExtractor;
  *
  * <p>Only stats that convert unambiguously to the internal representation are kept. A column whose
  * stats are absent or in a form that would need further interpretation (INT96, non-string binary,
- * non-micros timestamps) is skipped rather than risk writing wrong bounds to the target. A failure
- * to read stats never fails the sync; the record count is preserved whenever the footer is
- * readable.
+ * non-micros timestamps) is skipped rather than risk writing wrong bounds to the target. Column
+ * stats that cannot be read are dropped and the record count is kept.
+ *
+ * <p>A footer that cannot be read is retried ({@code xtable.delta.footerReadAttempts}, default 3)
+ * and then fails the sync, unless the file does not exist. It is never synced with 0 rows: query
+ * engines treat a file recorded with 0 rows as empty and skip it on any filtered query (Iceberg's
+ * {@code InclusiveMetricsEvaluator}), which hides its rows.
  *
  * <p>Column stats are kept for at most the first {@code xtable.delta.footerStatsMaxColumns}
  * (default 100, Iceberg's default for inferred metrics) leaf columns of the file in schema order;
@@ -65,15 +72,24 @@ import org.apache.xtable.parquet.ParquetMetadataExtractor;
 @Log4j2
 class DeltaParquetFooterStatsReader {
   static final String MAX_COLUMNS_PROPERTY = "xtable.delta.footerStatsMaxColumns";
+  static final String READ_ATTEMPTS_PROPERTY = "xtable.delta.footerReadAttempts";
   private static final int DEFAULT_MAX_COLUMNS = 100;
+  private static final int DEFAULT_READ_ATTEMPTS = 3;
+  private static final long RETRY_BACKOFF_MILLIS = 2000;
   private static final ParquetMetadataExtractor PARQUET_METADATA_EXTRACTOR =
       ParquetMetadataExtractor.getInstance();
 
   private final Configuration conf;
   private final int maxColumns;
+  private final int readAttempts;
+  private final long retryBackoffMillis;
 
   DeltaParquetFooterStatsReader(Configuration conf) {
-    this(conf, Integer.getInteger(MAX_COLUMNS_PROPERTY, DEFAULT_MAX_COLUMNS));
+    this(
+        conf,
+        Integer.getInteger(MAX_COLUMNS_PROPERTY, DEFAULT_MAX_COLUMNS),
+        Math.max(1, Integer.getInteger(READ_ATTEMPTS_PROPERTY, DEFAULT_READ_ATTEMPTS)),
+        RETRY_BACKOFF_MILLIS);
     log.info(
         "Column stats read from Parquet footers are limited to the first {} columns ({})",
         maxColumns < 0 ? "all" : maxColumns,
@@ -81,21 +97,19 @@ class DeltaParquetFooterStatsReader {
   }
 
   DeltaParquetFooterStatsReader(Configuration conf, int maxColumns) {
+    this(conf, maxColumns, DEFAULT_READ_ATTEMPTS, RETRY_BACKOFF_MILLIS);
+  }
+
+  DeltaParquetFooterStatsReader(
+      Configuration conf, int maxColumns, int readAttempts, long retryBackoffMillis) {
     this.conf = conf;
     this.maxColumns = maxColumns;
+    this.readAttempts = readAttempts;
+    this.retryBackoffMillis = retryBackoffMillis;
   }
 
   FileStats readStats(String fullPath, List<InternalField> fields) {
-    ParquetMetadata footer;
-    try {
-      footer = PARQUET_METADATA_EXTRACTOR.readParquetMetadata(conf, new Path(fullPath));
-    } catch (Exception e) {
-      log.warn(
-          "Failed to read Parquet footer for {}; file will be synced without stats: {}",
-          fullPath,
-          e.getMessage());
-      return FileStats.builder().columnStats(Collections.emptyList()).numRecords(0).build();
-    }
+    ParquetMetadata footer = readFooter(fullPath);
     long numRecords = footer.getBlocks().stream().mapToLong(BlockMetaData::getRowCount).sum();
     List<ColumnStat> columnStats;
     try {
@@ -108,6 +122,36 @@ class DeltaParquetFooterStatsReader {
       columnStats = Collections.emptyList();
     }
     return FileStats.builder().columnStats(columnStats).numRecords(numRecords).build();
+  }
+
+  private ParquetMetadata readFooter(String fullPath) {
+    for (int attempt = 1; ; attempt++) {
+      try {
+        return PARQUET_METADATA_EXTRACTOR.readParquetMetadata(conf, new Path(fullPath));
+      } catch (RuntimeException e) {
+        boolean missing = ExceptionUtils.indexOfType(e, FileNotFoundException.class) >= 0;
+        if (missing || attempt >= readAttempts) {
+          throw new ReadException(
+              String.format(
+                  "Cannot read the Parquet footer of %s after %d attempt(s), and it has no Delta"
+                      + " stats; not syncing it with 0 rows",
+                  fullPath, attempt),
+              e);
+        }
+        log.warn(
+            "Failed to read Parquet footer for {} (attempt {} of {}), retrying: {}",
+            fullPath,
+            attempt,
+            readAttempts,
+            e.getMessage());
+        try {
+          Thread.sleep(retryBackoffMillis * attempt);
+        } catch (InterruptedException interrupted) {
+          Thread.currentThread().interrupt();
+          throw new ReadException("Interrupted reading the Parquet footer of " + fullPath, e);
+        }
+      }
+    }
   }
 
   private List<ColumnStat> getColumnStats(ParquetMetadata footer, List<InternalField> fields) {

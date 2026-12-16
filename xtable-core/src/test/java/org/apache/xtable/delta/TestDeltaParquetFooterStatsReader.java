@@ -19,18 +19,24 @@
 package org.apache.xtable.delta;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.IOException;
 import java.math.BigDecimal;
+import java.net.URI;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 import org.apache.hadoop.conf.Configuration;
+import org.apache.hadoop.fs.FSDataInputStream;
 import org.apache.hadoop.fs.Path;
+import org.apache.hadoop.fs.RawLocalFileSystem;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
 import org.apache.parquet.hadoop.ParquetWriter;
@@ -43,6 +49,7 @@ import org.apache.parquet.schema.Types;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import org.apache.xtable.exception.ReadException;
 import org.apache.xtable.model.schema.InternalField;
 import org.apache.xtable.model.schema.InternalSchema;
 import org.apache.xtable.model.schema.InternalType;
@@ -167,13 +174,68 @@ public class TestDeltaParquetFooterStatsReader {
   }
 
   @Test
-  void missingFileYieldsEmptyStats() {
-    FileStats stats =
-        reader.readStats(
-            tempDir.resolve("missing.parquet").toString(),
-            Collections.singletonList(field("id", null, InternalType.LONG, null)));
-    assertEquals(0, stats.getNumRecords());
-    assertTrue(stats.getColumnStats().isEmpty());
+  void missingFileFailsInsteadOfZeroRows() {
+    // A file recorded with 0 rows is skipped by query engines on filtered reads: fail instead.
+    ReadException e =
+        assertThrows(
+            ReadException.class,
+            () ->
+                reader.readStats(
+                    tempDir.resolve("missing.parquet").toString(),
+                    Collections.singletonList(field("id", null, InternalType.LONG, null))));
+    assertTrue(e.getMessage().contains("after 1 attempt(s)"), e.getMessage());
+  }
+
+  @Test
+  void retriesAFooterThatFailsToRead() throws Exception {
+    String path = "flaky://" + writeIds(tempDir.resolve("ids.parquet").toString(), 4);
+    Configuration conf = new Configuration();
+    conf.set("fs.flaky.impl", FlakyFileSystem.class.getName());
+    conf.setBoolean("fs.flaky.impl.disable.cache", true);
+    List<InternalField> fields =
+        Collections.singletonList(field("id", null, InternalType.LONG, null));
+
+    FlakyFileSystem.failures.set(2);
+    FileStats stats = new DeltaParquetFooterStatsReader(conf, -1, 3, 1).readStats(path, fields);
+    assertEquals(4, stats.getNumRecords());
+
+    FlakyFileSystem.failures.set(3);
+    ReadException e =
+        assertThrows(
+            ReadException.class,
+            () -> new DeltaParquetFooterStatsReader(conf, -1, 3, 1).readStats(path, fields));
+    assertTrue(e.getMessage().contains("after 3 attempt(s)"), e.getMessage());
+  }
+
+  private static String writeIds(String path, int rows) throws IOException {
+    MessageType type =
+        Types.buildMessage().required(PrimitiveTypeName.INT64).named("id").named("m");
+    try (ParquetWriter<Group> writer =
+        ExampleParquetWriter.builder(new Path(path)).withType(type).build()) {
+      SimpleGroupFactory groups = new SimpleGroupFactory(type);
+      for (long i = 0; i < rows; i++) {
+        writer.write(groups.newGroup().append("id", i));
+      }
+    }
+    return path;
+  }
+
+  /** Local files whose opens fail while {@code failures} is positive. */
+  public static class FlakyFileSystem extends RawLocalFileSystem {
+    static final AtomicInteger failures = new AtomicInteger();
+
+    @Override
+    public URI getUri() {
+      return URI.create("flaky:///");
+    }
+
+    @Override
+    public FSDataInputStream open(Path f, int bufferSize) throws IOException {
+      if (failures.getAndDecrement() > 0) {
+        throw new IOException("transient failure");
+      }
+      return super.open(f, bufferSize);
+    }
   }
 
   private static Group row(SimpleGroupFactory groups, long id, String name, int price, int x) {

@@ -316,7 +316,7 @@ public class DeltaActionsConverter {
         footerZeroRecords.get()
       };
       if (footerZeroRecords.get() > 0) {
-        // 0 rows from a footer means the read failed or the file is empty; see the earlier WARN
+        // the footer says the file is empty; a footer that cannot be read fails the sync instead
         log.warn(message, args);
       } else {
         log.info(message, args);
